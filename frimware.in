@@ -1,0 +1,304 @@
+/*
+ * ESP32-S3 Internet Radio
+ *
+ * OLED SH1106:     SDA 11, SCL 10
+ * MAX98357A:       BCLK 16, LRC 15, DOUT 14
+ * KY-040 encoder:  CLK 4, DT 5, SW 6
+ *
+ * Board: ESP32S3 Dev Module, 16MB flash, 16M Flash (2MB APP/12.5MB FATFS),
+ *        OPI PSRAM, USB CDC On Boot enabled
+ * Libraries: ESP32-audioI2S, Adafruit GFX, Adafruit SH110X
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include <Audio.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include "esp_task_wdt.h"
+#include "soc/gpio_reg.h"
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define I2C_SDA 11
+#define I2C_SCL 10
+
+#define I2S_DOUT 14
+#define I2S_BCLK 16
+#define I2S_LRC  15
+
+#define ENCODER_CLK 4
+#define ENCODER_DT  5
+#define ENCODER_SW  6
+
+#define WIFI_SSID "<SSID>"
+#define WIFI_PASS "<Password>"
+
+#define MAX_VOLUME 21
+
+#define CONNECT_DELAY_MS 300
+#define LOADING_SCREEN_MS 800
+#define SPLASH_MS 2000
+#define WIFI_INFO_MS 2000
+#define BUTTON_LOCKOUT_MS 1300
+
+struct Station {
+  const char* url;
+  const char* name;
+  const char* label;
+};
+
+const Station stations[] = {
+  { "http://stream.live.vc.bbcmedia.co.uk/bbc_world_service", "BBC World Svc",   "BBC"  },
+  { "http://stream.srg-ssr.ch/m/rsj/mp3_128",                 "Swiss Jazz",      "SJ"   },
+  { "http://media-ice.musicradio.com/ClassicFMMP3",           "Classic FM UK",   "CFM"  },
+  { "http://icecast.vrtcdn.be/stubru-high.mp3",               "Studio Brussels", "STBR" },
+  { "https://stream.0nlineradio.com/jazz",                    "Online Jazz",     "JAZZ" },
+  { "http://streaming.radio.co/s774887f7b/listen",            "Lo-Fi Hip Hop",   "LOFI" },
+};
+const int numStations = sizeof(stations) / sizeof(stations[0]);
+
+Adafruit_SH1106G display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+Audio audio;
+
+int currentStation = 0;
+int currentVolume = 15;
+bool displayConnected = false;
+bool displayNeedsUpdate = false;
+
+bool connectPending = false;
+unsigned long switchStartedAt = 0;
+
+unsigned long screenHeldAt = 0;
+unsigned long screenHoldMs = 0;
+bool wifiInfoPending = false;
+
+void showText(const char* line1, const char* line2) {
+  if (!displayConnected) return;
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SH110X_WHITE);
+  display.setCursor(0, 20);
+  display.println(line1);
+  display.setCursor(0, 36);
+  display.println(line2);
+  display.display();
+}
+
+void holdScreen(unsigned long ms) {
+  screenHeldAt = millis();
+  screenHoldMs = ms;
+}
+
+bool isScreenHeld() {
+  return millis() - screenHeldAt < screenHoldMs;
+}
+
+void showSplash() {
+  if (!displayConnected) return;
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(SH110X_WHITE);
+  display.setCursor(15, 15);
+  display.println("ESP32");
+  display.setCursor(15, 35);
+  display.println("RADIO");
+  display.display();
+}
+
+void showWiFiConnected() {
+  if (!displayConnected) return;
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SH110X_WHITE);
+  display.setCursor(0, 15);
+  display.println("WiFi Connected!");
+  display.setCursor(0, 30);
+  display.println(WIFI_SSID);
+  display.setCursor(0, 45);
+  display.print("IP: ");
+  display.println(WiFi.localIP().toString());
+  display.display();
+}
+
+void updateDisplay() {
+  if (!displayConnected) return;
+  const Station& s = stations[currentStation];
+
+  display.clearDisplay();
+  display.setTextColor(SH110X_WHITE);
+
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("INTERNET RADIO");
+  display.drawLine(0, 10, SCREEN_WIDTH, 10, SH110X_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor((SCREEN_WIDTH - strlen(s.label) * 12) / 2, 18);
+  display.println(s.label);
+
+  display.setTextSize(1);
+  display.setCursor(0, 38);
+  display.println(s.name);
+
+  display.setCursor(0, 52);
+  display.print("VOL:");
+  display.print(currentVolume);
+  display.drawRect(40, 52, 82, 10, SH110X_WHITE);
+  display.fillRect(41, 53, map(currentVolume, 0, MAX_VOLUME, 0, 80), 8, SH110X_WHITE);
+
+  display.display();
+}
+
+void setVolume(int volume) {
+  volume = constrain(volume, 0, MAX_VOLUME);
+  if (volume == currentVolume) return;
+  currentVolume = volume;
+  audio.setVolume(currentVolume);
+  Serial.printf("Volume: %d/%d\n", currentVolume, MAX_VOLUME);
+  displayNeedsUpdate = true;
+}
+
+void playStation(int index) {
+  currentStation = index;
+  Serial.printf("Playing: %s\n", stations[index].name);
+  showText("Loading...", stations[index].name);
+  holdScreen(LOADING_SCREEN_MS);
+  audio.stopSong();
+  connectPending = true;
+  switchStartedAt = millis();
+}
+
+void handlePendingConnect() {
+  if (!connectPending || millis() - switchStartedAt < CONNECT_DELAY_MS) return;
+  connectPending = false;
+  audio.connecttohost(stations[currentStation].url);
+}
+
+// Quadrature decoder: counts transitions and acts once the encoder settles on a detent.
+void readRotaryEncoder() {
+  static const int8_t transitions[4][4] = {
+    {  0, -1,  1,  0 },
+    {  1,  0,  0, -1 },
+    { -1,  0,  0,  1 },
+    {  0,  1, -1,  0 },
+  };
+  static uint8_t lastState = 0b11;
+  static int8_t steps = 0;
+
+  uint32_t in = REG_READ(GPIO_IN_REG);
+  uint8_t state = (((in >> ENCODER_CLK) & 1) << 1) | ((in >> ENCODER_DT) & 1);
+  if (state == lastState) return;
+
+  steps += transitions[lastState][state];
+  lastState = state;
+  if (state != 0b11) return;
+
+  int dir = (steps > 0) - (steps < 0);
+  steps = 0;
+  if (dir != 0 && digitalRead(ENCODER_SW) == HIGH) {
+    setVolume(currentVolume + dir);
+  }
+}
+
+void readButton() {
+  static int lastState = HIGH;
+  static unsigned long lastChange = 0;
+
+  int state = digitalRead(ENCODER_SW);
+  if (state == lastState || millis() - lastChange < 250) return;
+  if (state == LOW && millis() - switchStartedAt < BUTTON_LOCKOUT_MS) return;
+
+  lastState = state;
+  lastChange = millis();
+  if (state == LOW) {
+    playStation((currentStation + 1) % numStations);
+  }
+}
+
+void readSerial() {
+  if (!Serial.available()) return;
+  char c = Serial.read();
+
+  if (c >= '0' && c < '0' + numStations) {
+    playStation(c - '0');
+  } else if (c == '+') {
+    setVolume(currentVolume + 1);
+  } else if (c == '-') {
+    setVolume(currentVolume - 1);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  esp_task_wdt_deinit();
+
+  pinMode(ENCODER_CLK, INPUT_PULLUP);
+  pinMode(ENCODER_DT, INPUT_PULLUP);
+  pinMode(ENCODER_SW, INPUT_PULLUP);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  displayConnected = display.begin(0x3C, true);
+  Serial.println(displayConnected ? "OLED ready" : "OLED not found");
+
+  showSplash();
+  unsigned long splashAt = millis();
+  bool splashShown = true;
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  while (WiFi.status() != WL_CONNECTED) {
+    if (splashShown && millis() - splashAt >= SPLASH_MS) {
+      showText("Connecting WiFi", WIFI_SSID);
+      splashShown = false;
+    }
+    delay(100);
+  }
+  WiFi.setSleep(false);
+  Serial.printf("\nWiFi connected, IP: %s\n", WiFi.localIP().toString().c_str());
+
+  audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
+  audio.setVolume(currentVolume);
+  audio.setConnectionTimeout(20000, 30000);
+
+  Serial.printf("Serial: 0-%d select station, + / - volume\n", numStations - 1);
+  playStation(0);
+
+  unsigned long splashElapsed = millis() - splashAt;
+  if (splashElapsed < SPLASH_MS) {
+    showSplash();
+    holdScreen(SPLASH_MS - splashElapsed);
+    wifiInfoPending = true;
+  } else {
+    showWiFiConnected();
+    holdScreen(WIFI_INFO_MS);
+  }
+}
+
+void loop() {
+  audio.loop();
+  handlePendingConnect();
+  readRotaryEncoder();
+
+  static unsigned long lastButtonRead = 0;
+  if (millis() - lastButtonRead > 10) {
+    readButton();
+    lastButtonRead = millis();
+  }
+
+  static unsigned long lastRedraw = 0;
+  if (isScreenHeld()) {
+    displayNeedsUpdate = true;
+  } else if (wifiInfoPending) {
+    wifiInfoPending = false;
+    showWiFiConnected();
+    holdScreen(WIFI_INFO_MS);
+  } else if ((displayNeedsUpdate && millis() - lastRedraw > 300) || millis() - lastRedraw > 2000) {
+    updateDisplay();
+    displayNeedsUpdate = false;
+    lastRedraw = millis();
+  }
+
+  readSerial();
+}
